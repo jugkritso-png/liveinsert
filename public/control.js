@@ -194,8 +194,14 @@
       renderLibrary(); renderPreview(); toast('บันทึกแล้ว');
     } catch (e) { toast(e.message, true); }
   });
+  // two-step delete: works in every window, with no browser confirm() box
+  let armed = false;
+  const disarm = () => { armed = false; $('edDelete').textContent = 'ลบภาพ'; };
+  $('editDlg').addEventListener('close', disarm);
   $('edDelete').onclick = async () => {
-    const i = byId(S.selectedId); if (!i || !confirm(`ลบ "${i.name}" ออกจากคลัง?`)) return;
+    const i = byId(S.selectedId); if (!i) return;
+    if (!armed) { armed = true; $('edDelete').textContent = 'กดอีกครั้งเพื่อลบ'; return; }
+    disarm();
     try {
       await api('/api/media/' + i.id, { method: 'DELETE' });
       S.items = S.items.filter((x) => x.id !== i.id); S.selectedId = null;
@@ -224,6 +230,18 @@
     try { await navigator.clipboard.writeText(link); toast('คัดลอกแล้ว: ' + link); }
     catch { try { prompt('คัดลอกลิงก์นี้ไปใส่ใน Browser Source ของ OBS / vMix', link); } catch { toast(link); } }
   };
+
+  // ---------- inside the desktop app: buttons that act on this computer ----------
+  const inApp = new URLSearchParams(location.search).has('app');
+  const appOpen = (what) => fetch('/api/app/open', { method: 'POST', body: what })
+    .then((r) => { if (!r.ok) throw new Error(); }).catch(() => toast('เปิดไม่ได้', true));
+  if (inApp) {
+    const box = $('appActions'); box.hidden = false;
+    box.append(
+      el('button', { type: 'button', className: 'ghost', textContent: 'ทดสอบ Output', onclick: () => appOpen('output') }),
+      el('button', { type: 'button', className: 'ghost', textContent: 'โฟลเดอร์ข้อมูล', onclick: () => appOpen('data') }));
+    $('logLink').onclick = (e) => { e.preventDefault(); appOpen('log'); };
+  }
 
   // ---------- start ----------
   (async () => {
