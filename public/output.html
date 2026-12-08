@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<title>LiveInsert Output</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+  body.checker { background: #2a2c30 repeating-conic-gradient(#323439 0 25%, transparent 0 50%) 0 0 / 40px 40px; }
+  #stage { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0; }
+  #stage img { transition: opacity var(--fade, 400ms) ease; }
+  #status { position: fixed; left: 12px; bottom: 12px; font: 14px system-ui, sans-serif; color: #fff; background: #e5484d; padding: 4px 10px; border-radius: 6px; display: none; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="status">LiveInsert: กำลังเชื่อมต่อใหม่…</div>
+<script src="/common.js"></script>
+<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  const id = params.get('id') || 'out-1';
+  const only = (params.get('layers') || '').split(',').filter(Boolean); // e.g. ?layers=full
+  if (params.has('checker')) document.body.classList.add('checker');
+
+  const stage = document.getElementById('stage');
+  const status = document.getElementById('status');
+  const fit = () => {
+    const s = Math.min(innerWidth / 1920, innerHeight / 1080);
+    stage.style.transform = `translate(${(innerWidth - 1920 * s) / 2}px, ${(innerHeight - 1080 * s) / 2}px) scale(${s})`;
+  };
+  addEventListener('resize', fit); fit();
+
+  const current = {};   // layer -> { key, el, transition }
+  const cache = new Map();
+  let lastSeq = -1;
+
+  const load = (src) => {
+    if (!cache.has(src)) {
+      const img = new Image(); img.src = src;
+      cache.set(src, img.decode().catch(() => {}).then(() => img));
+    }
+    return cache.get(src);
+  };
+  const remove = (el, transition) => {
+    if (transition === 'cut') return el.remove();
+    el.style.opacity = '0';
+    setTimeout(() => el.remove(), 450);
+  };
+
+  async function apply(layers) {
+    for (const layer of LI.LAYERS) {
+      const e = (only.length && !only.includes(layer)) ? null : layers[layer];
+      const key = e ? e.itemId + '|' + e.src + '|' + (e.hideAt || '') : null;
+      const cur = current[layer];
+      if ((cur ? cur.key : null) === key) continue;
+      if (!e) { if (cur && cur.el) remove(cur.el, cur.transition); delete current[layer]; continue; }
+      // keep showing the old image until the new one has loaded
+      current[layer] = { key, el: cur ? cur.el : null, transition: e.transition };
+      const proto = await load(e.src);
+      if (current[layer]?.key !== key) continue; // changed while loading
+      const el = proto.cloneNode();
+      Object.assign(el.style, LI.placement(layer, e));
+      el.alt = '';
+      if (e.transition === 'fade') el.style.opacity = '0';
+      stage.appendChild(el);
+      if (e.transition === 'fade') requestAnimationFrame(() => requestAnimationFrame(() => { el.style.opacity = '1'; }));
+      const old = current[layer].el;
+      current[layer].el = el;
+      if (old) remove(old, e.transition);
+    }
+  }
+
+  const conn = LI.connect(`role=output&id=${encodeURIComponent(id)}`, (m) => {
+    if (m.type === 'state' && m.seq !== lastSeq) { lastSeq = m.seq; apply(m.layers); }
+    else if (m.type === 'preload') m.srcs.forEach(load);
+  }, (ok) => { status.style.display = ok ? 'none' : 'block'; });
+  setInterval(() => conn.send({ type: 'heartbeat', outputId: id }), 2000);
+})();
+</script>
+</body>
+</html>
