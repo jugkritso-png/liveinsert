@@ -102,3 +102,15 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 .spacer { flex: 1; }
 .primary { min-height: 40px; padding: 0 16px; border-radius: 10px; border: 0; background: var(--text); color: var(--bg); font-weight: 600; }
 .danger { min-height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid #5c2326; background: transparent; color: #ffb3b5; }
+
+.chip-sep { width: 1px; align-self: stretch; background: var(--line2); margin: 4px 4px; }
+.kind { position: absolute; left: 6px; bottom: 6px; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; color: #fff; }
+.kind.pdf { background: #b4232a; } .kind.video { background: #1f7a52; }
+.dur { position: absolute; right: 6px; bottom: 6px; font-family: ui-monospace, monospace; font-size: 11px; padding: 2px 6px; border-radius: 4px; background: rgba(13,14,16,.85); color: var(--text); }
+.ph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px; color: rgba(255,255,255,.85); }
+.ph.pdf { background: #5c1c20; } .ph.video { background: #1b4d3b; }
+.stage canvas, .stage .ph { z-index: 1; }
+.pv-nav { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--muted); }
+.pv-nav button, .air-list .ctl { min-height: 32px; min-width: 36px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--line2); background: transparent; font-size: 12px; color: var(--text); }
+.air-list .num { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.air-list li { flex-wrap: wrap; }

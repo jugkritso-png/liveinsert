@@ -7,7 +7,7 @@
   html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
   body.checker { background: #2a2c30 repeating-conic-gradient(#323439 0 25%, transparent 0 50%) 0 0 / 40px 40px; }
   #stage { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0; }
-  #stage img { transition: opacity var(--fade, 400ms) ease; }
+  #stage img, #stage canvas, #stage video { transition: opacity var(--fade, 400ms) ease; }
   #status { position: fixed; left: 12px; bottom: 12px; font: 14px system-ui, sans-serif; color: #fff; background: #e5484d; padding: 4px 10px; border-radius: 6px; display: none; }
 </style>
 </head>
@@ -30,49 +30,103 @@
   };
   addEventListener('resize', fit); fit();
 
-  const current = {};   // layer -> { key, el, transition }
-  const cache = new Map();
-  let lastSeq = -1;
+  const current = {};   // layer -> { key, el, transition, entry }
+  const images = new Map();
+  let lastSeq = -1, offset = 0; // offset: server clock minus this computer's clock
 
-  const load = (src) => {
-    if (!cache.has(src)) {
+  const loadImage = (src) => {
+    if (!images.has(src)) {
       const img = new Image(); img.src = src;
-      cache.set(src, img.decode().catch(() => {}).then(() => img));
+      images.set(src, img.decode().catch(() => {}).then(() => img));
     }
-    return cache.get(src);
+    return images.get(src);
   };
   const remove = (el, transition) => {
+    if (el.tagName === 'VIDEO') el.pause();
     if (transition === 'cut') return el.remove();
     el.style.opacity = '0';
-    setTimeout(() => el.remove(), 450);
+    setTimeout(() => { el.remove(); if (el.tagName === 'VIDEO') el.removeAttribute('src'); }, 450);
   };
 
-  async function apply(layers) {
-    for (const layer of LI.LAYERS) {
-      const e = (only.length && !only.includes(layer)) ? null : layers[layer];
-      const key = e ? e.itemId + '|' + e.src + '|' + (e.hideAt || '') : null;
-      const cur = current[layer];
-      if ((cur ? cur.key : null) === key) continue;
-      if (!e) { if (cur && cur.el) remove(cur.el, cur.transition); delete current[layer]; continue; }
-      // keep showing the old image until the new one has loaded
-      current[layer] = { key, el: cur ? cur.el : null, transition: e.transition };
-      const proto = await load(e.src);
-      if (current[layer]?.key !== key) continue; // changed while loading
-      const el = proto.cloneNode();
-      Object.assign(el.style, LI.placement(layer, e));
-      el.alt = '';
-      if (e.transition === 'fade') el.style.opacity = '0';
-      stage.appendChild(el);
-      if (e.transition === 'fade') requestAnimationFrame(() => requestAnimationFrame(() => { el.style.opacity = '1'; }));
-      const old = current[layer].el;
-      current[layer].el = el;
-      if (old) remove(old, e.transition);
-    }
+  // A video follows the server: play/pause, where it is, sound, looping.
+  function syncVideo(v, e) {
+    v.loop = e.endMode === 'loop';
+    v.volume = Math.min(1, Math.max(0, e.volume ?? 1));
+    if (!v.dataset.forcedMute) v.muted = !!e.muted;
+    const target = LI.videoTime(e, offset);
+    const drift = Math.abs((v.currentTime || 0) - target);
+    if (drift > (e.playing ? 0.4 : 0.05) && v.readyState >= 1) { try { v.currentTime = target; } catch { /* not seekable yet */ } }
+    const atEnd = e.duration > 0 && e.endMode !== 'loop' && target >= e.duration - 0.05;
+    if (e.playing && !atEnd) {
+      if (v.paused) v.play().catch(() => { v.muted = true; v.dataset.forcedMute = '1'; v.play().catch(() => {}); });
+    } else if (!v.paused) v.pause();
   }
 
+  function makeElement(layer, e) {
+    const kind = LI.kind(e);
+    if (kind === 'pdf') return LI.pageCanvas(e.src, e.page || 1, 1920, 1080);
+    if (kind === 'video') {
+      const v = document.createElement('video');
+      v.src = e.src; v.preload = 'auto'; v.playsInline = true;
+      return new Promise((resolve) => {
+        const done = () => resolve(v);
+        v.addEventListener('loadeddata', done, { once: true });
+        v.addEventListener('error', done, { once: true });
+        setTimeout(done, 4000);
+      });
+    }
+    return loadImage(e.src).then((img) => img.cloneNode());
+  }
+
+  // Each layer is handled on its own, so a slow PDF page never holds up a logo.
+  async function applyLayer(layer, e) {
+    const kind = LI.kind(e);
+    const key = !e ? null : kind === 'pdf' ? `${e.itemId}|${e.src}|${e.page}`
+      : kind === 'video' ? `${e.itemId}|${e.src}` : `${e.itemId}|${e.src}|${e.hideAt || ''}`;
+    const cur = current[layer];
+    if (cur && e) cur.entry = e;
+    if ((cur ? cur.key : null) === key) {
+      if (kind === 'video' && cur.el) syncVideo(cur.el, e);
+      return;
+    }
+    if (!e) { if (cur && cur.el) remove(cur.el, cur.transition); delete current[layer]; return; }
+    // keep showing what is there until the new one is ready
+    current[layer] = { key, el: cur ? cur.el : null, transition: e.transition, entry: e };
+    let el;
+    try { el = await makeElement(layer, e); } catch (err) { console.error(err); return; }
+    if (current[layer]?.key !== key) return; // changed while loading
+    Object.assign(el.style, LI.placement(layer, e));
+    if (el.tagName === 'IMG') el.alt = '';
+    // turning PDF pages: cut unless asked to fade, and only the first page fades in
+    const fade = e.transition === 'fade';
+    if (fade) el.style.opacity = '0';
+    stage.appendChild(el);
+    if (kind === 'video') syncVideo(el, current[layer].entry);
+    if (fade) requestAnimationFrame(() => requestAnimationFrame(() => { el.style.opacity = '1'; }));
+    const old = current[layer].el;
+    current[layer].el = el;
+    if (old) remove(old, e.transition);
+    if (kind === 'pdf' && e.pages > (e.page || 1)) LI.pageCanvas(e.src, (e.page || 1) + 1, 1920, 1080).catch(() => {}); // next page ready
+  }
+  function apply(layers) {
+    for (const layer of LI.LAYERS) applyLayer(layer, (only.length && !only.includes(layer)) ? null : layers[layer]);
+  }
+  // keep playing videos in step with the server's clock
+  setInterval(() => {
+    for (const layer of LI.LAYERS) {
+      const c = current[layer];
+      if (c && c.el && c.el.tagName === 'VIDEO' && c.entry) syncVideo(c.el, c.entry);
+    }
+  }, 1000);
+
   const conn = LI.connect(`role=output&id=${encodeURIComponent(id)}`, (m) => {
-    if (m.type === 'state' && m.seq !== lastSeq) { lastSeq = m.seq; apply(m.layers); }
-    else if (m.type === 'preload') m.srcs.forEach(load);
+    if (m.type === 'state') {
+      if (m.serverNow) offset = m.serverNow - Date.now();
+      if (m.seq !== lastSeq) { lastSeq = m.seq; apply(m.layers); }
+    } else if (m.type === 'preload') {
+      if (m.kind === 'pdf') m.srcs.forEach((src) => LI.pageCanvas(src, m.page || 1, 1920, 1080).catch(() => {}));
+      else if (m.kind !== 'video') m.srcs.forEach(loadImage);
+    }
   }, (ok) => { status.style.display = ok ? 'none' : 'block'; });
   setInterval(() => conn.send({ type: 'heartbeat', outputId: id }), 2000);
 })();

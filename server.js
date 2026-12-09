@@ -1,22 +1,24 @@
-// LiveInsert server — runs on its own (`node server.js`) or inside the desktop app.
-// No dependencies. Data is kept in plain JSON files so it works with any Node.js 18+ and inside Electron.
+// LiveInsert server — runs on its own (`node server.js`); the desktop/Android app has the same server in Rust
+// (src-tauri/src/server.rs). No dependencies. Data is kept in plain JSON files. Node.js 18+.
 'use strict';
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const os = require('node:os');
+const { spawn } = require('node:child_process');
 
 const LAYERS = ['full', 'lower', 'corner', 'logo'];
-const MAX_UPLOAD = 40 * 1024 * 1024;
-const EXT = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp' };
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
+const MAX_UPLOAD = 4 * 1024 * 1024 * 1024; // videos can be large
+const END_MODES = ['hide', 'hold', 'loop'];
+const EXT = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp', 'application/pdf': '.pdf', 'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/webm': '.webm' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.pdf': 'application/pdf', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm' };
 
 function lanAddresses() {
   return Object.values(os.networkInterfaces()).flat().filter((a) => a && a.family === 'IPv4' && !a.internal).map((a) => a.address);
 }
 
-// ---------- image inspection (size + transparency, no libraries) ----------
+// ---------- file inspection (no libraries) ----------
 function inspectImage(buf) {
   if (buf.length > 26 && buf.readUInt32BE(0) === 0x89504e47) { // PNG
     const ct = buf[25];
@@ -24,7 +26,7 @@ function inspectImage(buf) {
     return { mime: 'image/png', width: buf.readUInt32BE(16), height: buf.readUInt32BE(20), alpha: ct === 4 || ct === 6 || (trns !== -1 && (idat === -1 || trns < idat)) };
   }
   if (buf.slice(0, 3).toString() === 'GIF') return { mime: 'image/gif', width: buf.readUInt16LE(6), height: buf.readUInt16LE(8), alpha: true };
-  if (buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP') {
+  if (buf.length > 30 && buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP') {
     const chunk = buf.slice(12, 16).toString();
     if (chunk === 'VP8X') return { mime: 'image/webp', width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3), alpha: !!(buf[20] & 0x10) };
     if (chunk === 'VP8L') { const b = buf.readUInt32LE(21); return { mime: 'image/webp', width: (b & 0x3fff) + 1, height: ((b >> 14) & 0x3fff) + 1, alpha: !!((b >> 28) & 1) }; }
@@ -43,6 +45,47 @@ function inspectImage(buf) {
   return null;
 }
 
+// What kind of file is this? `head` is the first bytes, `ext` the original extension.
+function inspectFile(head, ext) {
+  const img = inspectImage(head);
+  if (img) return { kind: 'image', ...img };
+  if (head.slice(0, 5).toString() === '%PDF-') return { kind: 'pdf', mime: 'application/pdf' };
+  if (head.length > 12 && head.slice(4, 8).toString() === 'ftyp') {
+    const brand = head.slice(8, 12).toString();
+    return { kind: 'video', mime: brand === 'qt  ' || ext === '.mov' ? 'video/quicktime' : 'video/mp4' };
+  }
+  if (head.length > 4 && head.readUInt32BE(0) === 0x1a45dfa3) return { kind: 'video', mime: 'video/webm' };
+  if (head.slice(0, 4).toString() === 'PK\x03\x04') {
+    if (ext === '.key' || head.includes('Index/')) return { kind: 'keynote' };
+    if (ext === '.pptx' || head.includes('ppt/')) return { kind: 'pptx' };
+  }
+  return null;
+}
+
+// ---------- PowerPoint → PDF with LibreOffice, when it is installed ----------
+function findSoffice() {
+  const candidates = [
+    process.env.SOFFICE,
+    '/Applications/LibreOffice.app/Contents/MacOS/soffice',
+    'C:\\Program Files\\LibreOffice\\program\\soffice.exe',
+    'C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe',
+    '/usr/bin/soffice', '/usr/local/bin/soffice', '/opt/homebrew/bin/soffice', '/snap/bin/libreoffice',
+  ].filter(Boolean);
+  return candidates.find((c) => { try { return fs.statSync(c).isFile(); } catch { return false; } }) || null;
+}
+function convertToPdf(soffice, input, outDir) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(soffice, ['--headless', '--norestore', '--convert-to', 'pdf', '--outdir', outDir, input], { stdio: 'ignore' });
+    const t = setTimeout(() => { p.kill(); reject(new Error('แปลงไฟล์นานเกินไป')); }, 180000);
+    p.on('error', (e) => { clearTimeout(t); reject(e); });
+    p.on('exit', (code) => {
+      clearTimeout(t);
+      const out = path.join(outDir, path.basename(input).replace(/\.[^.]+$/, '') + '.pdf');
+      if (code === 0 && fs.existsSync(out)) resolve(out); else reject(new Error('แปลงไฟล์ไม่สำเร็จ'));
+    });
+  });
+}
+
 // ---------- small JSON store ----------
 function jsonFile(file, fallback) {
   let value = fallback;
@@ -56,9 +99,13 @@ function jsonFile(file, fallback) {
   };
 }
 
+const num = (v, lo, hi, dflt) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt; };
+
 function createServer({ dataDir, publicDir = path.join(__dirname, 'public'), pin = '' } = {}) {
   const MEDIA = path.join(dataDir, 'media');
+  const TMP = path.join(dataDir, 'tmp');
   fs.mkdirSync(MEDIA, { recursive: true });
+  fs.mkdirSync(TMP, { recursive: true });
   const mediaStore = jsonFile(path.join(dataDir, 'media.json'), []);
   const stateStore = jsonFile(path.join(dataDir, 'state.json'), null);
   const LOG_FILE = path.join(dataDir, 'air-log.ndjson');
@@ -87,18 +134,39 @@ function createServer({ dataDir, publicDir = path.join(__dirname, 'public'), pin
     const s = state.layers[l];
     if (s && s.hideAt) { if (Date.parse(s.hideAt) <= Date.now()) state.layers[l] = null; else scheduleHide(l, s); }
   }
-  function commit() { state.seq++; stateStore.set(state); broadcast({ type: 'state', ...state }); }
+  const stateMessage = () => ({ type: 'state', serverNow: Date.now(), ...state });
+  function commit() { state.seq++; stateStore.set(state); broadcast(stateMessage()); }
 
-  function take({ itemId, layer, transition, autoHideSec }) {
-    const item = getMedia(String(itemId));
-    if (!item) return 'ไม่พบภาพ';
-    if (!LAYERS.includes(layer)) layer = item.defaultLayer || 'full';
-    const sec = Number(autoHideSec) || 0;
+  // A playing video that should hide at its end gets a hide time.
+  function videoHideAt(e) {
+    if (e.kind !== 'video' || !e.playing || e.endMode !== 'hide' || !(e.duration > 0)) return null;
+    return new Date(e.startedAt + Math.max(0, e.duration - e.position) * 1000).toISOString();
+  }
+
+  function take(m) {
+    const item = getMedia(String(m.itemId));
+    if (!item) return 'ไม่พบไฟล์';
+    let layer = LAYERS.includes(m.layer) ? m.layer : item.defaultLayer || 'full';
+    const kind = item.kind || 'image';
     const entry = {
-      itemId: item.id, name: item.name, src: item.src, width: item.width, height: item.height, hasAlpha: item.hasAlpha,
-      transition: transition === 'cut' ? 'cut' : 'fade',
-      hideAt: sec > 0 ? new Date(Date.now() + sec * 1000).toISOString() : null,
+      itemId: item.id, name: item.name, kind, src: item.src, thumb: item.thumb || null,
+      width: item.width, height: item.height, hasAlpha: !!item.hasAlpha,
+      transition: m.transition === 'cut' ? 'cut' : 'fade', hideAt: null,
     };
+    if (kind === 'pdf') {
+      entry.pages = item.pages || 0;
+      entry.page = Math.max(1, Math.round(num(m.page, 1, entry.pages || 9999, 1)));
+    }
+    if (kind === 'video') {
+      Object.assign(entry, {
+        duration: item.duration || 0, position: 0, startedAt: Date.now(), playing: m.autoPlay !== false,
+        endMode: END_MODES.includes(m.endMode) ? m.endMode : 'hold', volume: num(m.volume, 0, 1, 1), muted: !!m.muted,
+      });
+      entry.hideAt = videoHideAt(entry);
+    } else {
+      const sec = Number(m.autoHideSec) || 0;
+      if (sec > 0) entry.hideAt = new Date(Date.now() + sec * 1000).toISOString();
+    }
     state.layers[layer] = entry;
     scheduleHide(layer, entry);
     logAir(entry, layer, 'take');
@@ -112,6 +180,40 @@ function createServer({ dataDir, publicDir = path.join(__dirname, 'public'), pin
       clearTimeout(hideTimers[l]); logAir(cur, l, 'clear'); state.layers[l] = null; changed = true;
     }
     if (changed) commit();
+  }
+  // Turn a page of the PDF on a layer.
+  function setPage(m) {
+    const e = state.layers[m.layer];
+    if (!e || e.kind !== 'pdf') return;
+    const page = Math.round(num(m.page, 1, e.pages || 9999, e.page));
+    if (page === e.page) return;
+    state.layers[m.layer] = { ...e, page };
+    commit();
+  }
+  // Play, pause, seek or change the sound of the video on a layer.
+  function videoControl(m) {
+    const e0 = state.layers[m.layer];
+    if (!e0 || e0.kind !== 'video') return;
+    const e = { ...e0 };
+    const t = Date.now();
+    const at = () => (e.playing ? e.position + (t - e.startedAt) / 1000 : e.position);
+    if (m.action === 'play' && !e.playing) {
+      if (e.duration > 0 && e.position >= e.duration - 0.05) e.position = 0;
+      e.playing = true; e.startedAt = t;
+    } else if (m.action === 'pause' && e.playing) {
+      e.position = e.duration > 0 ? Math.min(e.duration, at()) : at(); e.playing = false; e.startedAt = t;
+    } else if (m.action === 'seek') {
+      e.position = num(m.position, 0, e.duration || 1e9, 0); e.startedAt = t;
+    } else if (m.action === 'sound') {
+      e.volume = num(m.volume, 0, 1, e.volume); e.muted = !!m.muted;
+    } else if (m.action === 'endMode' && END_MODES.includes(m.endMode)) {
+      if (e.playing) { e.position = at(); e.startedAt = t; }
+      e.endMode = m.endMode;
+    } else return;
+    e.hideAt = videoHideAt(e);
+    state.layers[m.layer] = e;
+    scheduleHide(m.layer, e);
+    commit();
   }
 
   // ---------- minimal WebSocket (RFC 6455, text frames) ----------
@@ -136,9 +238,11 @@ function createServer({ dataDir, publicDir = path.join(__dirname, 'public'), pin
     if (m.type === 'take') { const err = take(m); if (err) wsSend(c, { type: 'error', message: err }); }
     else if (m.type === 'clear') clear(m.layer);
     else if (m.type === 'clearAll') clear(null);
+    else if (m.type === 'page') setPage(m);
+    else if (m.type === 'video') videoControl(m);
     else if (m.type === 'preload') {
       const item = getMedia(String(m.itemId));
-      if (item) for (const o of clients) if (o.role === 'output') wsSend(o, { type: 'preload', srcs: [item.src] });
+      if (item) broadcast({ type: 'preload', srcs: [item.src], kind: item.kind || 'image', page: Number(m.page) || 1 });
     }
   }
   function handleUpgrade(req, socket) {
@@ -151,7 +255,7 @@ function createServer({ dataDir, publicDir = path.join(__dirname, 'public'), pin
     socket.setNoDelay(true);
     const c = { socket, role, id: url.searchParams.get('id') || role, lastSeen: Date.now() };
     clients.add(c);
-    wsSend(c, { type: 'state', ...state });
+    wsSend(c, stateMessage());
     let buf = Buffer.alloc(0);
     socket.on('data', (chunk) => {
       buf = Buffer.concat([buf, chunk]);
@@ -180,14 +284,25 @@ function createServer({ dataDir, publicDir = path.join(__dirname, 'public'), pin
     res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' });
     res.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
   }
-  function serveFile(res, dir, rel, cache) {
+  // Files are streamed, with Range support so videos can seek.
+  function serveFile(req, res, dir, rel, cache) {
     const root = path.resolve(dir);
     const file = path.resolve(root, '.' + path.sep + rel);
     if (!file.startsWith(root + path.sep)) return send(res, 403, { error: 'forbidden' });
-    fs.readFile(file, (err, data) => {
-      if (err) return send(res, 404, { error: 'not found' });
-      res.writeHead(200, { 'Content-Type': TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Cache-Control': cache ? 'public, max-age=31536000, immutable' : 'no-cache' });
-      res.end(data);
+    fs.stat(file, (err, st) => {
+      if (err || !st.isFile()) return send(res, 404, { error: 'not found' });
+      const headers = { 'Content-Type': TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Cache-Control': cache ? 'public, max-age=31536000, immutable' : 'no-cache' };
+      const r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+      if (r && (r[1] || r[2])) {
+        let start = r[1] ? Number(r[1]) : st.size - Number(r[2]);
+        let end = r[1] && r[2] ? Number(r[2]) : st.size - 1;
+        start = Math.max(0, start); end = Math.min(st.size - 1, end);
+        if (start > end) { res.writeHead(416, { 'Content-Range': `bytes */${st.size}` }); return res.end(); }
+        res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${st.size}`, 'Content-Length': end - start + 1 });
+        return fs.createReadStream(file, { start, end }).pipe(res);
+      }
+      res.writeHead(200, { ...headers, 'Content-Length': st.size });
+      fs.createReadStream(file).pipe(res);
     });
   }
   function readBody(req, limit) {
@@ -198,34 +313,88 @@ function createServer({ dataDir, publicDir = path.join(__dirname, 'public'), pin
       req.on('error', reject);
     });
   }
+  function saveBody(req, dest, limit) {
+    return new Promise((resolve, reject) => {
+      const out = fs.createWriteStream(dest);
+      let size = 0, failed = false;
+      const fail = (e) => { if (failed) return; failed = true; out.destroy(); fs.rm(dest, () => {}); reject(e); };
+      req.on('data', (d) => { size += d.length; if (size > limit) { req.destroy(); fail(new Error('too large')); } });
+      req.on('error', fail); out.on('error', fail);
+      out.on('finish', () => { if (!failed) resolve(size); });
+      req.pipe(out);
+    });
+  }
+  function readHead(file, n) {
+    const fd = fs.openSync(file, 'r');
+    try { const b = Buffer.alloc(n); const got = fs.readSync(fd, b, 0, n, 0); return b.slice(0, got); } finally { fs.closeSync(fd); }
+  }
   const authed = (req, url) => !pin || req.headers['x-pin'] === pin || url.searchParams.get('pin') === pin;
   const csv = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const onAirIds = () => new Set(LAYERS.map((l) => state.layers[l]?.itemId).filter(Boolean));
+
+  async function upload(req, res) {
+    let rawName = 'file';
+    try { rawName = decodeURIComponent(req.headers['x-filename'] || 'file'); } catch { /* keep default */ }
+    const ext = path.extname(rawName).toLowerCase();
+    const name = rawName.replace(/\.[^.]+$/, '').slice(0, 120) || 'file';
+    const id = crypto.randomUUID().slice(0, 8);
+    const tmp = path.join(TMP, id + '.upload');
+    await saveBody(req, tmp, MAX_UPLOAD);
+    let info = inspectFile(readHead(tmp, 256 * 1024), ext);
+    const bad = (code, error) => { fs.rm(tmp, () => {}); return send(res, code, { error }); };
+    if (!info) return bad(415, 'รองรับภาพ (PNG JPG GIF WebP), PDF, สไลด์ PowerPoint และวิดีโอ (MP4 MOV WebM)');
+    if (info.kind === 'keynote') return bad(415, 'ไฟล์ Keynote: กรุณา Export เป็น PDF ใน Keynote ก่อน (File → Export To → PDF)');
+    let source = tmp;
+    if (info.kind === 'pptx') {
+      const soffice = findSoffice();
+      if (!soffice) return bad(415, 'ต้องติดตั้ง LibreOffice เพื่อเปิดไฟล์ PowerPoint — หรือ Export เป็น PDF แล้วอัปโหลดแทน');
+      const named = path.join(TMP, id + '.pptx');
+      fs.renameSync(tmp, named);
+      try { source = await convertToPdf(soffice, named, TMP); } catch (e) { fs.rm(named, () => {}); return send(res, 500, { error: e.message }); }
+      fs.rm(named, () => {});
+      info = { kind: 'pdf', mime: 'application/pdf', fromSlides: true };
+    }
+    const file = id + EXT[info.mime];
+    fs.renameSync(source, path.join(MEDIA, file));
+    const item = {
+      id, name, kind: info.kind, src: '/media/' + file, mime: info.mime,
+      width: info.width || 0, height: info.height || 0, hasAlpha: !!info.alpha,
+      defaultLayer: 'full', tags: [], createdAt: now(), pages: 0, duration: 0, thumb: null,
+      ...(info.fromSlides ? { fromSlides: true } : {}),
+    };
+    if (info.kind === 'image') {
+      const fullFrame = info.alpha && info.height > 0 && Math.abs(info.width / info.height - 16 / 9) < 0.02;
+      // opaque images cover the screen; transparent graphics sit above them
+      item.defaultLayer = !info.alpha ? 'full' : fullFrame ? 'lower' : (info.width <= 800 && info.height <= 400) ? 'logo' : 'lower';
+    }
+    saveMedia([item, ...allMedia()]);
+    return send(res, 201, item);
+  }
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     let p;
     try { p = decodeURIComponent(url.pathname); } catch { return send(res, 400, { error: 'bad url' }); }
     try {
-      if (p === '/api/info') return send(res, 200, { pinRequired: !!pin, addresses: lanAddresses(), port: server.address().port });
+      if (p === '/api/info') {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        return send(res, 200, { pinRequired: !!pin, addresses: lanAddresses(), port: server.address().port, slides: !!findSoffice() });
+      }
       if (p === '/api/media' && req.method === 'GET') return send(res, 200, allMedia());
       if (p.startsWith('/api/') && !authed(req, url)) return send(res, 401, { error: 'ต้องใส่ PIN' });
 
-      if (p === '/api/media' && req.method === 'POST') {
-        const buf = await readBody(req, MAX_UPLOAD);
-        const info = inspectImage(buf);
-        if (!info) return send(res, 415, { error: 'รองรับเฉพาะ PNG, JPG, GIF, WebP' });
-        const id = crypto.randomUUID().slice(0, 8);
-        const file = id + EXT[info.mime];
+      if (p === '/api/media' && req.method === 'POST') return await upload(req, res);
+      const t = p.match(/^\/api\/media\/([\w-]+)\/thumb$/);
+      if (t && req.method === 'POST') {
+        const item = getMedia(t[1]); if (!item) return send(res, 404, { error: 'not found' });
+        const buf = await readBody(req, 5 * 1024 * 1024);
+        const img = inspectImage(buf);
+        if (!img) return send(res, 415, { error: 'thumbnail must be an image' });
+        const file = item.id + '-thumb' + EXT[img.mime];
         fs.writeFileSync(path.join(MEDIA, file), buf);
-        let name = 'image';
-        try { name = decodeURIComponent(req.headers['x-filename'] || 'image'); } catch { /* keep default */ }
-        name = name.replace(/\.[^.]+$/, '').slice(0, 120) || 'image';
-        const fullFrame = info.alpha && info.height > 0 && Math.abs(info.width / info.height - 16 / 9) < 0.02;
-        // opaque images cover the screen; transparent graphics sit above them
-        const defaultLayer = !info.alpha ? 'full' : fullFrame ? 'lower' : (info.width <= 800 && info.height <= 400) ? 'logo' : 'lower';
-        const item = { id, name, src: '/media/' + file, mime: info.mime, width: info.width, height: info.height, hasAlpha: info.alpha, defaultLayer, tags: [], createdAt: now() };
-        saveMedia([item, ...allMedia()]);
-        return send(res, 201, item);
+        const upd = { ...item, thumb: '/media/' + file + '?v=' + Date.now().toString(36) };
+        saveMedia(allMedia().map((x) => (x.id === item.id ? upd : x)));
+        return send(res, 200, upd);
       }
       const m = p.match(/^\/api\/media\/([\w-]+)$/);
       if (m && req.method === 'PATCH') {
@@ -234,30 +403,35 @@ function createServer({ dataDir, publicDir = path.join(__dirname, 'public'), pin
         const upd = {
           ...item,
           name: b.name ? String(b.name).slice(0, 120) : item.name,
-          tags: Array.isArray(b.tags) ? [...new Set(b.tags.map((t) => String(t).trim()).filter(Boolean))] : item.tags,
+          tags: Array.isArray(b.tags) ? [...new Set(b.tags.map((t2) => String(t2).trim()).filter(Boolean))] : item.tags,
           defaultLayer: LAYERS.includes(b.defaultLayer) ? b.defaultLayer : item.defaultLayer,
+          pages: b.pages !== undefined ? Math.round(num(b.pages, 0, 100000, item.pages || 0)) : item.pages || 0,
+          duration: b.duration !== undefined ? num(b.duration, 0, 360000, item.duration || 0) : item.duration || 0,
+          width: b.width !== undefined ? Math.round(num(b.width, 0, 100000, item.width)) : item.width,
+          height: b.height !== undefined ? Math.round(num(b.height, 0, 100000, item.height)) : item.height,
         };
         saveMedia(allMedia().map((x) => (x.id === item.id ? upd : x)));
         return send(res, 200, upd);
       }
       if (m && req.method === 'DELETE') {
         const item = getMedia(m[1]); if (!item) return send(res, 404, { error: 'not found' });
-        if (LAYERS.some((l) => state.layers[l]?.itemId === item.id)) return send(res, 409, { error: 'ภาพนี้กำลังออกอากาศ — CLEAR ก่อนลบ' });
+        if (onAirIds().has(item.id)) return send(res, 409, { error: 'ไฟล์นี้กำลังออกอากาศ — CLEAR ก่อนลบ' });
         saveMedia(allMedia().filter((x) => x.id !== item.id));
         fs.rm(path.join(MEDIA, path.basename(item.src)), () => {});
+        if (item.thumb) fs.rm(path.join(MEDIA, path.basename(item.thumb.split('?')[0])), () => {});
         return send(res, 200, { ok: true });
       }
       if (p === '/api/log.csv') {
         let lines = [];
         try { lines = fs.readFileSync(LOG_FILE, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { /* no log yet */ }
-        const body = '﻿' + ['เวลา,ภาพ,เลเยอร์,การกระทำ', ...lines.map((r) => [r.at, r.name, r.layer, r.action].map(csv).join(','))].join('\r\n');
+        const body = '\ufeff' + ['เวลา,ไฟล์,เลเยอร์,การกระทำ', ...lines.map((r) => [r.at, r.name, r.layer, r.action].map(csv).join(','))].join('\r\n');
         res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="liveinsert-log.csv"' });
         return res.end(body);
       }
-      if (p.startsWith('/media/')) return serveFile(res, MEDIA, p.slice(7), true);
-      if (p === '/') return serveFile(res, publicDir, 'index.html');
-      if (p === '/output') return serveFile(res, publicDir, 'output.html');
-      return serveFile(res, publicDir, p.slice(1));
+      if (p.startsWith('/media/')) return serveFile(req, res, MEDIA, p.slice(7), true);
+      if (p === '/') return serveFile(req, res, publicDir, 'index.html');
+      if (p === '/output') return serveFile(req, res, publicDir, 'output.html');
+      return serveFile(req, res, publicDir, p.slice(1));
     } catch (e) {
       return send(res, e.message === 'too large' ? 413 : 500, { error: e.message });
     }
@@ -284,7 +458,7 @@ function createServer({ dataDir, publicDir = path.join(__dirname, 'public'), pin
   return { listen, close, lanAddresses };
 }
 
-module.exports = { createServer, lanAddresses };
+module.exports = { createServer, lanAddresses, inspectFile };
 
 // ---------- run directly: node server.js ----------
 if (require.main === module) {
