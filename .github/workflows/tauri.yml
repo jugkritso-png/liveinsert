@@ -163,8 +163,9 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          msg=$( (grep -E -A 14 '^(error|Error|FAILURE|e: )' build.log 2>/dev/null || true) | head -200 | sed -e 's/%/%25/g' -e 's/\r//g' | awk '{printf "%s%%0A", $0}')
-          echo "::error title=Build Android::${msg:-no error lines found; see the log}"
+          sed -e 's/\x1b\[[0-9;]*m//g' build.log > clean.log || true
+          msg=$( (grep -n -i -E -B 2 -A 12 'error(\[E[0-9]+\])?:|could not compile|linker|not found' clean.log 2>/dev/null || tail -80 clean.log) | head -220 | sed -e 's/%/%25/g' -e 's/\r//g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Build Android::${msg:-no log}"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
