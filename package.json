@@ -4,6 +4,7 @@
   "description": "ค้นหาภาพแล้ว Insert ขึ้นจอในโปรแกรมถ่ายทอดสดแบบ realtime",
   "private": true,
   "scripts": {
+    "tauri": "tauri",
     "icons": "tauri icon build/icon.png",
     "build": "tauri build",
     "server": "node server.js"
