@@ -16,7 +16,7 @@ use axum::{
     },
     http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, patch},
     Json, Router,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -504,6 +504,7 @@ async fn log_csv(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
 }
 
 // Actions on this computer (open a folder or the default browser): only from the app's own window.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn app_open(State(app): State<App>, ConnectInfo(addr): ConnectInfo<SocketAddr>, body: String) -> Response {
     if !addr.ip().is_loopback() { return json_error(StatusCode::FORBIDDEN, "local only"); }
     let pin = if app.pin.is_empty() { String::new() } else { format!("&pin={}", app.pin) };
@@ -612,9 +613,11 @@ pub async fn start(data_dir: PathBuf, pin: String, want_port: u16) -> std::io::R
         .route("/api/media", get(list_media).post(upload))
         .route("/api/media/:id", patch(patch_media).delete(delete_media))
         .route("/api/log.csv", get(log_csv))
-        .route("/api/app/open", post(app_open))
         .route("/media/:file", get(media_file))
-        .route("/ws", get(ws_handler))
+        .route("/ws", get(ws_handler));
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let router = router.route("/api/app/open", axum::routing::post(app_open));
+    let router = router
         .fallback(static_file)
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .with_state(app.clone());

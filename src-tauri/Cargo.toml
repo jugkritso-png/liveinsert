@@ -4,12 +4,15 @@ version = "1.0.0"
 description = "ค้นหาภาพแล้ว Insert ขึ้นจอในโปรแกรมถ่ายทอดสดแบบ realtime"
 edition = "2021"
 
+[lib]
+name = "liveinsert_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
 axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
@@ -20,8 +23,12 @@ mime_guess = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1", features = ["v4"] }
 if-addrs = "0.13"
-opener = { version = "0.7", features = ["reveal"] }
 percent-encoding = "2"
+
+# desktop only: the quit question and opening folders / the browser
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-dialog = "2"
+opener = "0.7"
 
 [profile.release]
 codegen-units = 1

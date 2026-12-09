@@ -232,7 +232,8 @@
   };
 
   // ---------- inside the desktop app: buttons that act on this computer ----------
-  const inApp = new URLSearchParams(location.search).has('app');
+  const params = new URLSearchParams(location.search);
+  const inApp = params.has('app') && !params.has('mobile'); // phone: no folders / browser to open
   const appOpen = (what) => fetch('/api/app/open', { method: 'POST', body: what })
     .then((r) => { if (!r.ok) throw new Error(); }).catch(() => toast('เปิดไม่ได้', true));
   if (inApp) {

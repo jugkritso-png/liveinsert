@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LiveInsert</title>
+<link rel="icon" href="/icon-192.png">
+<style>
+  [hidden] { display: none !important; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: #0d0e10; color: #ecedee; font-family: "IBM Plex Sans Thai", "Noto Sans Thai", system-ui, sans-serif;
+         padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); }
+  main { max-width: 480px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 18px; }
+  .mark { width: 30px; height: 30px; border-radius: 8px; background: #e5484d; }
+  h1 { margin: 8px 0 0; font-size: 24px; }
+  .card { padding: 18px; border-radius: 14px; background: #16181b; border: 1px solid #24272c; display: flex; flex-direction: column; gap: 12px; }
+  .card h2 { margin: 0; font-size: 17px; }
+  .card p { margin: 0; font-size: 14px; line-height: 1.6; color: #b4b9bf; }
+  label { font-size: 13px; color: #9ba1a6; display: flex; flex-direction: column; gap: 6px; }
+  input { height: 48px; padding: 0 14px; border-radius: 10px; border: 1px solid #2c3036; background: #0d0e10; color: #ecedee; font: inherit; font-size: 16px; }
+  button { min-height: 52px; border-radius: 12px; border: 0; font: inherit; font-size: 16px; font-weight: 600; cursor: pointer; }
+  .primary { background: #e5484d; color: #fff; }
+  .secondary { background: #ecedee; color: #0d0e10; }
+  .link { font-family: ui-monospace, monospace; font-size: 13px; color: #c9ddff; padding: 10px 12px; border-radius: 8px; background: #0d0e10; border: 1px solid #24272c; word-break: break-all; }
+  .err { color: #ffb3b5; font-size: 13px; }
+  .muted { font-size: 12px; color: #7c828a; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand"><span class="mark" aria-hidden="true"></span>LiveInsert</div>
+  <h1>ใช้มือถือเครื่องนี้แบบไหน</h1>
+
+  <form class="card" id="remoteForm">
+    <h2>รีโมตสั่งเครื่องหลัก</h2>
+    <p>คอมที่เปิด LiveInsert อยู่เป็นเซิร์ฟเวอร์ มือถือใช้ค้นหาภาพ กด TAKE / CLEAR ผ่าน WiFi วงเดียวกัน</p>
+    <label>ที่อยู่เครื่องหลัก (ดูได้จากลิงก์ Output บนเครื่องหลัก)
+      <input id="addr" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="เช่น 192.168.1.20:8080" required>
+    </label>
+    <div id="addrErr" class="err" hidden></div>
+    <button class="primary" type="submit">เชื่อมต่อ</button>
+  </form>
+
+  <div class="card">
+    <h2>ใช้มือถือนี้เป็นเซิร์ฟเวอร์</h2>
+    <p>ไม่ต้องมีคอม ภาพเก็บในมือถือ ให้ OBS / vMix เปิดลิงก์ Output นี้ (ต้องต่อ WiFi วงเดียวกัน)</p>
+    <div id="outLink" class="link">กำลังหาที่อยู่…</div>
+    <button class="secondary" type="button" id="useLocal">เปิดแผงควบคุมในมือถือ</button>
+    <p class="muted">เปิดแอปค้างไว้และอย่าให้จอดับระหว่างออกอากาศ Android อาจหยุดแอปที่อยู่เบื้องหลัง</p>
+  </div>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const saved = localStorage.getItem('li-remote') || '';
+  $('addr').value = saved;
+
+  // "192.168.1.20", "192.168.1.20:8080", "http://192.168.1.20:8080/output?id=out-1" → "http://192.168.1.20:8080"
+  function normalize(text) {
+    let t = text.trim();
+    if (!t) return null;
+    if (!/^https?:\/\//i.test(t)) t = 'http://' + t;
+    try {
+      const u = new URL(t);
+      if (!u.hostname) return null;
+      if (!u.port && u.protocol === 'http:') u.port = '8080';
+      return u.origin;
+    } catch { return null; }
+  }
+  $('remoteForm').onsubmit = (e) => {
+    e.preventDefault();
+    const origin = normalize($('addr').value);
+    if (!origin) { $('addrErr').textContent = 'ที่อยู่ไม่ถูกต้อง ลองแบบ 192.168.1.20:8080'; $('addrErr').hidden = false; return; }
+    localStorage.setItem('li-remote', $('addr').value.trim());
+    // check the main computer answers before leaving this page (3 s)
+    const btn = e.submitter || $('remoteForm').querySelector('button');
+    btn.disabled = true; btn.textContent = 'กำลังเชื่อมต่อ…'; $('addrErr').hidden = true;
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 3000);
+    fetch(origin + '/api/info', { mode: 'no-cors', signal: ctl.signal })
+      .then(() => { location.href = origin + '/'; })
+      .catch(() => {
+        $('addrErr').textContent = 'เชื่อมต่อไม่ได้ — ตรวจว่าเปิด LiveInsert บนเครื่องหลักอยู่ และต่อ WiFi วงเดียวกัน';
+        $('addrErr').hidden = false;
+      })
+      .finally(() => { clearTimeout(t); btn.disabled = false; btn.textContent = 'เชื่อมต่อ'; });
+  };
+  $('useLocal').onclick = () => { location.href = '/?app=1&mobile=1'; };
+
+  fetch('/api/info').then((r) => r.json()).then((info) => {
+    const ip = (info.addresses || [])[0];
+    $('outLink').textContent = ip ? `http://${ip}:${info.port}/output?id=out-1` : 'ยังไม่ได้ต่อ WiFi — ต่อ WiFi แล้วเปิดแอปใหม่';
+  }).catch(() => { $('outLink').textContent = 'หาที่อยู่ไม่ได้'; });
+})();
+</script>
+</body>
+</html>
